@@ -96,26 +96,45 @@ def imu_messages(accel, gyro, args):
         sequence += 1
 
 
-def image_messages(bag, image_topic, output_topic):
-    previous_stamp = -1
+def ordered_image_payloads(records):
+    # Keep only metadata in memory. Camera acquisition timestamps can arrive
+    # out of order relative to bag receive timestamps or Tango bag file splits.
+    with tempfile.TemporaryFile() as spool:
+        index = []
+        for stamp, metadata, payload in records:
+            index.append((stamp, metadata, spool.tell(), len(payload)))
+            spool.write(payload)
+        for stamp, metadata, offset, size in sorted(index, key=lambda entry: entry[0]):
+            spool.seek(offset)
+            yield stamp, metadata, spool.read(size)
+
+
+def tango_image_records(bag, image_topic):
     for _, wrapped, _ in bag.read_messages(topics=[image_topic]):
         image = wrapped.image
         header = image.header if image.header.stamp.to_nsec() else wrapped.metadata.header
         stamp = header.stamp.to_nsec()
-        if stamp <= 0 or stamp < previous_stamp:
-            raise ValueError("Missing or out-of-order camera acquisition timestamp: {}".format(stamp))
-        previous_stamp = stamp
+        if stamp <= 0:
+            raise ValueError("Missing camera acquisition timestamp")
         if image.encoding.lower() not in ("mono8", "8uc1"):
             raise ValueError("Unsupported camera encoding: {}".format(image.encoding))
         if (not image.width or not image.height or image.step < image.width
                 or len(image.data) != image.height * image.step):
             raise ValueError("Invalid frame dimensions or stride at {}".format(stamp))
-        rows = np.frombuffer(bytes(image.data), dtype=np.uint8).reshape(image.height, image.step)
-        ok, png = cv2.imencode(".png", rows[:, :image.width])
+        yield stamp, (header, image.width, image.height, image.step), bytes(image.data)
+
+
+def compressed_tango_images(records, output_topic, frame_id=None):
+    for stamp, metadata, payload in ordered_image_payloads(records):
+        header, width, height, step = metadata
+        rows = np.frombuffer(payload, dtype=np.uint8).reshape(height, step)
+        ok, png = cv2.imencode(".png", rows[:, :width])
         if not ok:
             raise ValueError("PNG encoding failed at {}".format(stamp))
         message = CompressedImage()
         message.header = header
+        if frame_id is not None:
+            message.header.frame_id = frame_id
         message.format = "mono8; png compressed"
         message.data = png.tobytes()
         yield stamp, output_topic, message
@@ -135,7 +154,8 @@ def convert(args):
             counts = {args.imu_topic: 0, args.image_topic: 0}
             with rosbag.Bag(temporary, "w") as output:
                 imu = imu_messages(accel, gyro, args)
-                images = image_messages(source, image_topic, args.image_topic)
+                images = compressed_tango_images(
+                    tango_image_records(source, image_topic), args.image_topic)
                 for stamp, topic, message in merge(imu, images):
                     output.write(topic, message, ros_time(stamp))
                     counts[topic] += 1
